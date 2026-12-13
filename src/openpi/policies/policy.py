@@ -68,6 +68,8 @@ class Policy(BasePolicy):
         self._rtc = rtc
         if rtc is not None:
             self._metadata = {**self._metadata, "rtc": rtc}
+        if not is_pytorch:  # zima/rtc: a request {"batch": [obs, ...]} is answered by infer_batch
+            self._metadata = {**self._metadata, "batch": {"protocol": 1}}
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
 
@@ -124,6 +126,59 @@ class Policy(BasePolicy):
             "infer_ms": model_time * 1000,
         }
         return outputs
+
+    def infer_batch(self, observations: Sequence[dict], *, pad_to: int | None = None) -> list[dict]:
+        """zima/rtc: answer several requests with one `sample_actions` call (JAX models only).
+
+        Each observation goes through the input transforms on its own, exactly as `infer` would take it, and
+        the results are stacked into one batch. When any request carries an `action_prefix`, or always for an
+        inpainting policy, every item gets one (a request without it gets an empty prefix, delay 0 and
+        prefix_length 0, which samples the same chunk as the plain path: nothing inpainted, zero guidance
+        weight), with its own delay and prefix length. An inpainting server so compiles one graph per batch
+        size; a guidance server keeps the plain path for batches without a prefix (guidance costs a
+        vector-Jacobian product). `pad_to` repeats the last item up to that batch size, so a few compiled batch shapes serve
+        every count; the padding's outputs are dropped. Returns one output dict per observation, in order,
+        each as `infer` returns it, with `policy_timing` {"infer_ms", "batch_size", "padded_to"} for the
+        whole batch.
+        """
+        if self._is_pytorch_model:
+            raise ValueError("batched inference is implemented for JAX models only")
+        n = len(observations)
+        if n < 1:
+            raise ValueError("infer_batch needs at least one observation")
+        size = n if pad_to is None else int(pad_to)
+        if size < n:
+            raise ValueError(f"pad_to {size} is smaller than the batch {n}")
+        items, prefixes = [], []
+        for obs in observations:
+            inputs = jax.tree.map(lambda x: x, obs)
+            raw_prefix = inputs.pop("action_prefix", None)
+            prefixes.append(None if raw_prefix is None else self._action_prefix(raw_prefix))
+            items.append(self._input_transform(inputs))
+        items += [items[-1]] * (size - n)
+        prefixes += [prefixes[-1]] * (size - n)
+        inputs = jax.tree.map(lambda *xs: jnp.asarray(np.stack([np.asarray(x) for x in xs])), *items)
+        sample_kwargs = dict(self._sample_kwargs)
+        inpaint = self._rtc is not None and self._rtc["mode"] == "inpaint"
+        if inpaint or any(p is not None for p in prefixes):
+            horizon, width = self._rtc["action_horizon"], self._rtc["action_dim"]
+            empty = self._action_prefix(
+                {"actions": np.zeros((horizon, width)), "delay": 0, "prefix_length": 0}
+            )
+            prefixes = [empty if p is None else p for p in prefixes]
+            sample_kwargs["action_prefix"] = jax.tree.map(lambda *xs: jnp.concatenate(xs), *prefixes)
+        self._rng, sample_rng = jax.random.split(self._rng)
+        observation = _model.Observation.from_dict(inputs)
+        start_time = time.monotonic()
+        actions = self._sample_actions(sample_rng, observation, **sample_kwargs)
+        batch = {"state": np.asarray(inputs["state"]), "actions": np.asarray(actions)}
+        model_time = time.monotonic() - start_time
+        results = []
+        for i in range(n):
+            outputs = self._output_transform(jax.tree.map(lambda x: x[i], batch))
+            outputs["policy_timing"] = {"infer_ms": model_time * 1000, "batch_size": n, "padded_to": size}
+            results.append(outputs)
+        return results
 
     @property
     def metadata(self) -> dict[str, Any]:

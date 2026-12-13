@@ -58,7 +58,15 @@ class WebsocketPolicyServer:
                 obs = msgpack_numpy.unpackb(await websocket.recv())
 
                 infer_time = time.monotonic()
-                action = self._policy.infer(obs)
+                if "batch" in obs:
+                    # zima/rtc: {"batch": [obs, ...]} -> {"batch": [action, ...]}, one sample_actions call,
+                    # padded to the next power of two so a few compiled shapes serve every batch size.
+                    batch = obs["batch"]
+                    if not isinstance(batch, list) or not batch:
+                        raise ValueError("a batch request is {'batch': [observation, ...]}, at least one")
+                    action = {"batch": self._policy.infer_batch(batch, pad_to=1 << (len(batch) - 1).bit_length())}
+                else:
+                    action = self._policy.infer(obs)
                 infer_time = time.monotonic() - infer_time
 
                 action["server_timing"] = {
